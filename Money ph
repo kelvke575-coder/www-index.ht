@@ -1,0 +1,351 @@
+import os, textwrap, zipfile
+
+root = "/mnt/data/SwiftWallet"
+files = {
+"README.md": r"""
+# SwiftWallet — Android + API starter
+
+A mobile-money starter project for Kenya. It includes an Android (Kotlin + Jetpack Compose) client, a Node.js/Express API, and a PostgreSQL schema.
+
+## Important
+This is a **development/demo wallet**, not a licensed financial service. The included transfer flow moves demo balances inside the app database only. It does not move real cash or connect to M-Pesa. Before handling real funds, obtain the required Kenyan regulatory approvals, use an authorized payment provider, complete security testing, and configure Safaricom Daraja credentials through a secure backend.
+
+## Requirements
+- Android Studio (current stable), Android SDK 26+
+- Node.js 20+
+- PostgreSQL 15+
+
+## Run the API
+```bash
+cd backend
+cp .env.example .env
+npm install
+createdb swiftwallet
+psql -d swiftwallet -f schema.sql
+npm run dev
+```
+API listens on `http://10.0.2.2:4000` from the Android emulator. For a physical phone, replace the base URL in `MainActivity.kt` with your computer's LAN IP and ensure both devices share the same network.
+
+## Run Android
+Open `android/` in Android Studio, allow Gradle sync, then run on an emulator or Android phone.
+
+## API endpoints
+- `POST /api/auth/register` — `{ "phone": "2547XXXXXXXX", "pin": "1234" }`
+- `POST /api/auth/login` — `{ "phone": "2547XXXXXXXX", "pin": "1234" }`
+- `GET /api/wallet` — bearer token required
+- `POST /api/transfers` — `{ "recipientPhone": "2547XXXXXXXX", "amount": 100 }`
+- `GET /api/transactions` — bearer token required
+
+The starter uses PIN hashing, signed JWT sessions, parameterized SQL, and a database transaction with row locks for transfers. Add OTP delivery, rate limiting, audit monitoring, idempotency keys, device binding, and independent security review before production.
+""",
+"backend/package.json": r"""{
+  "name": "swiftwallet-api",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {"dev": "node --watch server.js", "start": "node server.js"},
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.13.1"
+  }
+}""",
+"backend/.env.example": r"""PORT=4000
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/swiftwallet
+JWT_SECRET=replace-with-a-long-random-secret
+""",
+"backend/schema.sql": r"""
+CREATE TABLE users (
+  id BIGSERIAL PRIMARY KEY,
+  phone VARCHAR(16) UNIQUE NOT NULL,
+  pin_hash TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE wallets (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT UNIQUE NOT NULL REFERENCES users(id),
+  balance_kes NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (balance_kes >= 0),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE transactions (
+  id BIGSERIAL PRIMARY KEY,
+  reference UUID NOT NULL UNIQUE,
+  sender_wallet_id BIGINT REFERENCES wallets(id),
+  recipient_wallet_id BIGINT REFERENCES wallets(id),
+  amount_kes NUMERIC(14,2) NOT NULL CHECK (amount_kes > 0),
+  type VARCHAR(24) NOT NULL CHECK (type IN ('TRANSFER','DEPOSIT','WITHDRAWAL')),
+  status VARCHAR(16) NOT NULL DEFAULT 'SUCCESS',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX transactions_sender_idx ON transactions(sender_wallet_id, created_at DESC);
+CREATE INDEX transactions_recipient_idx ON transactions(recipient_wallet_id, created_at DESC);
+""",
+"backend/server.js": r"""
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { Pool } = require('pg');
+const { randomUUID } = require('crypto');
+
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+  throw new Error('Set JWT_SECRET to a random value of at least 32 characters');
+}
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const app = express();
+app.use(helmet());
+app.use(cors());
+app.use(express.json({ limit: '20kb' }));
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10 }));
+app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 100 }));
+
+function auth(req, res, next) {
+  const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET);
+    next();
+  } catch { res.status(401).json({ error: 'Please log in again' }); }
+}
+const validPhone = p => /^2547\d{8}$/.test(String(p || ''));
+const validPin = p => /^\d{4,6}$/.test(String(p || ''));
+
+app.get('/api/health', (_req, res) => res.json({ status: 'ok', app: 'SwiftWallet' }));
+
+app.post('/api/auth/register', async (req, res) => {
+  const { phone, pin } = req.body || {};
+  if (!validPhone(phone) || !validPin(pin)) return res.status(400).json({ error: 'Use a Kenyan mobile number (2547XXXXXXXX) and a 4–6 digit PIN' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const hash = await bcrypt.hash(pin, 12);
+    const u = await client.query('INSERT INTO users(phone,pin_hash) VALUES($1,$2) RETURNING id,phone', [phone, hash]);
+    await client.query('INSERT INTO wallets(user_id) VALUES($1)', [u.rows[0].id]);
+    await client.query('COMMIT');
+    res.status(201).json({ message: 'Account created. Demo wallet starts at KSh 0.00', user: u.rows[0] });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(e.code === '23505' ? 409 : 500).json({ error: e.code === '23505' ? 'Phone number already registered' : 'Could not create account' });
+  } finally { client.release(); }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { phone, pin } = req.body || {};
+  if (!validPhone(phone) || !validPin(pin)) return res.status(400).json({ error: 'Invalid phone or PIN format' });
+  const q = await pool.query('SELECT id,phone,pin_hash FROM users WHERE phone=$1', [phone]);
+  if (!q.rowCount || !(await bcrypt.compare(pin, q.rows[0].pin_hash))) return res.status(401).json({ error: 'Incorrect phone number or PIN' });
+  const token = jwt.sign({ userId: q.rows[0].id, phone }, process.env.JWT_SECRET, { expiresIn: '2h' });
+  res.json({ token, user: { id: q.rows[0].id, phone } });
+});
+
+app.get('/api/wallet', auth, async (req, res) => {
+  const q = await pool.query('SELECT balance_kes FROM wallets WHERE user_id=$1', [req.user.userId]);
+  if (!q.rowCount) return res.status(404).json({ error: 'Wallet not found' });
+  res.json({ currency: 'KES', balance: q.rows[0].balance_kes });
+});
+
+app.post('/api/transfers', auth, async (req, res) => {
+  const { recipientPhone, amount } = req.body || {};
+  const value = Number(amount);
+  if (!validPhone(recipientPhone) || !Number.isFinite(value) || value <= 0 || value > 500000 || Math.round(value * 100) !== value * 100)
+    return res.status(400).json({ error: 'Enter a valid recipient and amount (up to KSh 500,000)' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const sender = await client.query('SELECT w.id,w.balance_kes FROM wallets w WHERE w.user_id=$1 FOR UPDATE', [req.user.userId]);
+    const recipient = await client.query('SELECT w.id,u.phone FROM wallets w JOIN users u ON u.id=w.user_id WHERE u.phone=$1 FOR UPDATE', [recipientPhone]);
+    if (!sender.rowCount || !recipient.rowCount) throw new Error('WALLET_NOT_FOUND');
+    if (String(req.user.phone) === String(recipientPhone)) throw new Error('SAME_ACCOUNT');
+    if (Number(sender.rows[0].balance_kes) < value) throw new Error('INSUFFICIENT_FUNDS');
+    await client.query('UPDATE wallets SET balance_kes=balance_kes-$1,updated_at=NOW() WHERE id=$2', [value, sender.rows[0].id]);
+    await client.query('UPDATE wallets SET balance_kes=balance_kes+$1,updated_at=NOW() WHERE id=$2', [value, recipient.rows[0].id]);
+    const tx = await client.query(
+      'INSERT INTO transactions(reference,sender_wallet_id,recipient_wallet_id,amount_kes,type) VALUES($1,$2,$3,$4,$5) RETURNING reference,amount_kes,created_at',
+      [randomUUID(), sender.rows[0].id, recipient.rows[0].id, value, 'TRANSFER']
+    );
+    await client.query('COMMIT');
+    res.status(201).json({ message: 'Demo transfer successful', transaction: tx.rows[0] });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    const messages = { WALLET_NOT_FOUND: [404, 'Recipient wallet not found'], SAME_ACCOUNT: [400, 'You cannot send money to yourself'], INSUFFICIENT_FUNDS: [400, 'Insufficient wallet balance'] };
+    const [status, message] = messages[e.message] || [500, 'Transfer failed'];
+    res.status(status).json({ error: message });
+  } finally { client.release(); }
+});
+
+app.get('/api/transactions', auth, async (req, res) => {
+  const q = await pool.query(
+    `SELECT t.reference,t.amount_kes,t.type,t.status,t.created_at,
+      CASE WHEN t.sender_wallet_id=w.id THEN 'SENT' ELSE 'RECEIVED' END AS direction
+     FROM transactions t JOIN wallets w ON (t.sender_wallet_id=w.id OR t.recipient_wallet_id=w.id)
+     WHERE w.user_id=$1 ORDER BY t.created_at DESC LIMIT 100`, [req.user.userId]);
+  res.json({ transactions: q.rows });
+});
+
+const port = Number(process.env.PORT || 4000);
+app.listen(port, () => console.log(`SwiftWallet API listening on ${port}`));
+""",
+"android/settings.gradle.kts": r"""pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+rootProject.name = "SwiftWallet"
+include(":app")
+""",
+"android/build.gradle.kts": r"""plugins {
+    id("com.android.application") version "8.7.3" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+}
+""",
+"android/gradle.properties": "org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nkotlin.code.style=official\n",
+"android/app/build.gradle.kts": r"""plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+android {
+    namespace = "com.swiftwallet"
+    compileSdk = 35
+    defaultConfig {
+        applicationId = "com.swiftwallet"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0"
+    }
+    buildFeatures { compose = true }
+}
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.activity:activity-compose:1.10.0")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling")
+}
+""",
+"android/app/src/main/AndroidManifest.xml": r"""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="SwiftWallet" android:usesCleartextTraffic="true">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+    </application>
+</manifest>
+""",
+"android/app/src/main/java/com/swiftwallet/MainActivity.kt": r"""
+package com.swiftwallet
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+private val Forest = Color(0xFF123B2D)
+private val Mint = Color(0xFFB9F2D5)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { MaterialTheme { SwiftWalletScreen() } }
+    }
+}
+
+@Composable
+fun SwiftWalletScreen() {
+    var tab by remember { mutableStateOf("Home") }
+    var amount by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("Demo mode — no real money is moved.") }
+    val activityItems = remember { mutableStateListOf("Welcome to SwiftWallet", "Your wallet is ready") }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                listOf("Home", "Send", "History", "Profile").forEach {
+                    NavigationBarItem(selected = tab == it, onClick = { tab = it },
+                        icon = { Text(when(it) { "Home" -> "⌂"; "Send" -> "↗"; "History" -> "◷"; else -> "●" }) },
+                        label = { Text(it) })
+                }
+            }
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).padding(20.dp)) {
+            Text("SwiftWallet", fontSize = 25.sp, fontWeight = FontWeight.Bold, color = Forest)
+            Spacer(Modifier.height(18.dp))
+            when (tab) {
+                "Home" -> {
+                    Card(colors = CardDefaults.cardColors(containerColor = Forest), shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(22.dp)) {
+                            Text("Available balance", color = Mint)
+                            Text("KSh 0.00", color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                            Text("Demo wallet", color = Mint)
+                        }
+                    }
+                    Spacer(Modifier.height(22.dp))
+                    Text("Quick actions", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("Send", "Receive", "History").forEach { label ->
+                            Button(onClick = { tab = if (label == "Receive") "Profile" else label }, modifier = Modifier.weight(1f)) { Text(label) }
+                        }
+                    }
+                    Spacer(Modifier.height(24.dp))
+                    Text("Recent activity", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    activityItems.forEach { Text("•  $it", Modifier.padding(top = 10.dp)) }
+                }
+                "Send" -> {
+                    Text("Send money", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(16.dp))
+                    OutlinedTextField(phone, { phone = it }, label = { Text("Recipient phone (2547XXXXXXXX)") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(amount, { amount = it }, label = { Text("Amount (KES)") }, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = {
+                        message = "Demo screen only. Connect to the secure API to complete a transfer."
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
+                    Text(message, Modifier.padding(top = 12.dp), color = Forest)
+                }
+                "History" -> {
+                    Text("Transaction history", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("No transactions yet. Your activity will appear here.")
+                }
+                else -> {
+                    Text("Profile & wallet", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("Account: Demo user", Modifier.padding(top = 12.dp))
+                    Text("Currency: Kenyan Shilling (KES)")
+                    Text("Deposits and withdrawals are not enabled in this starter.")
+                }
+            }
+        }
+    }
+}
+"""
+}
+for path, content in files.items():
+    full = os.path.join(root, path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(textwrap.dedent(content).lstrip())
+
+zip_path = "/mnt/data/SwiftWallet_Android_API_Starter.zip"
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for base, _, names in os.walk(root):
+        for name in names:
+            full = os.path.join(base, name)
+            z.write(full, os.path.relpath(full, root))
+print(f"Created {zip_path} with {len(files)} project files.")
